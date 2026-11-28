@@ -27,3 +27,8 @@ python app.py
 ```
 
 Buka `http://localhost:3000`.
+
+## Admin Panel
+- URL: `/admin`
+- Login memakai `ADMIN_EMAIL` dan `ADMIN_PASSWORD` dari Railway Variables.
+- Fitur: tambah/edit/hapus user, status aktif, expiry, kuota database, dan reset daftar database terdaftar.

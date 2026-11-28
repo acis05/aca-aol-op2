@@ -9,7 +9,7 @@ from urllib.parse import urlencode
 import pandas as pd
 import requests
 import jwt
-from flask import Flask, request, jsonify, render_template, redirect
+from flask import Flask, request, jsonify, render_template, redirect, session
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -25,6 +25,9 @@ JWT_SECRET = os.getenv("JWT_SECRET", "dev_jwt_change_me")
 SECRET_KEY = os.getenv("SECRET_KEY", "dev_change_me")
 
 AO_OP_SAVE_PATH = os.getenv("AO_OP_SAVE_PATH", "/api/other-payment/bulk-save.do")
+
+ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "admin@aca-aol.id").strip().lower()
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
 
 OAUTH_AUTHORIZE_URL = "https://account.accurate.id/oauth/authorize"
 OAUTH_TOKEN_URL = "https://account.accurate.id/oauth/token"
@@ -175,6 +178,24 @@ def require_auth(fn):
             return jsonify({"ok": False, "message": "Invalid session"}), 401
         return fn(*args, **kwargs)
 
+    return wrapper
+
+
+def require_admin_page(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not session.get("admin_logged_in"):
+            return redirect("/admin/login")
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+def require_admin_api(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not session.get("admin_logged_in"):
+            return jsonify({"ok": False, "message": "Admin unauthorized"}), 401
+        return fn(*args, **kwargs)
     return wrapper
 
 
@@ -555,6 +576,114 @@ def other_payment_payload_to_form_params(payload: dict) -> dict:
 @app.get("/")
 def home():
     return render_template("index.html")
+
+
+# =========================
+# Routes: Admin
+# =========================
+@app.route("/admin/login", methods=["GET", "POST"])
+def admin_login():
+    if request.method == "POST":
+        email = (request.form.get("email") or "").strip().lower()
+        password = request.form.get("password") or ""
+        if email == ADMIN_EMAIL and password == ADMIN_PASSWORD:
+            session["admin_logged_in"] = True
+            session["admin_email"] = email
+            return redirect("/admin")
+        return render_template("admin_login.html", error="Email atau password admin salah")
+    return render_template("admin_login.html")
+
+
+@app.get("/admin/logout")
+def admin_logout():
+    session.pop("admin_logged_in", None)
+    session.pop("admin_email", None)
+    return redirect("/admin/login")
+
+
+@app.get("/admin")
+@require_admin_page
+def admin_dashboard():
+    return render_template("admin.html", admin_email=session.get("admin_email"))
+
+
+@app.get("/api/admin/licenses")
+@require_admin_api
+def admin_list_licenses():
+    licenses = [normalize_license_record(x) for x in load_licenses()]
+    public = []
+    for lic in licenses:
+        public.append({
+            "email": lic.get("email"),
+            "customer_name": lic.get("customer_name"),
+            "active": bool(lic.get("active")),
+            "expires": lic.get("expires"),
+            "max_databases": lic.get("max_databases", 5),
+            "allowed_databases": lic.get("allowed_databases", []),
+        })
+    return jsonify({"ok": True, "licenses": public})
+
+
+@app.post("/api/admin/licenses")
+@require_admin_api
+def admin_save_license():
+    data = request.get_json(silent=True) or {}
+    email = (data.get("email") or "").strip().lower()
+    if not email:
+        return jsonify({"ok": False, "message": "Email wajib"}), 400
+
+    licenses = load_licenses()
+    lic = next((x for x in licenses if str(x.get("email", "")).strip().lower() == email), None)
+    is_new = lic is None
+    if is_new:
+        lic = {"email": email, "allowed_databases": []}
+        licenses.append(lic)
+
+    lic["email"] = email
+    lic["customer_name"] = (data.get("customer_name") or email).strip()
+    lic["active"] = bool(data.get("active", True))
+    lic["expires"] = data.get("expires") or None
+    try:
+        lic["max_databases"] = max(1, int(data.get("max_databases") or 5))
+    except Exception:
+        return jsonify({"ok": False, "message": "max_databases harus angka"}), 400
+
+    password = str(data.get("password") or "")
+    if password:
+        lic["password_sha256"] = sha256(password)
+    elif is_new:
+        return jsonify({"ok": False, "message": "Password wajib untuk user baru"}), 400
+
+    normalize_license_record(lic)
+    save_licenses(licenses)
+    return jsonify({"ok": True, "message": "Lisensi tersimpan"})
+
+
+@app.post("/api/admin/licenses/reset-databases")
+@require_admin_api
+def admin_reset_databases():
+    data = request.get_json(silent=True) or {}
+    email = (data.get("email") or "").strip().lower()
+    licenses = load_licenses()
+    lic = next((x for x in licenses if str(x.get("email", "")).strip().lower() == email), None)
+    if not lic:
+        return jsonify({"ok": False, "message": "User tidak ditemukan"}), 404
+    lic["allowed_databases"] = []
+    save_licenses(licenses)
+    return jsonify({"ok": True, "message": "Daftar database berhasil di-reset"})
+
+
+@app.delete("/api/admin/licenses")
+@require_admin_api
+def admin_delete_license():
+    data = request.get_json(silent=True) or {}
+    email = (data.get("email") or "").strip().lower()
+    licenses = load_licenses()
+    new_licenses = [x for x in licenses if str(x.get("email", "")).strip().lower() != email]
+    if len(new_licenses) == len(licenses):
+        return jsonify({"ok": False, "message": "User tidak ditemukan"}), 404
+    save_licenses(new_licenses)
+    return jsonify({"ok": True, "message": "User dihapus"})
 
 
 # =========================
